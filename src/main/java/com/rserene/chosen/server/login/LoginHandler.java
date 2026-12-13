@@ -1,6 +1,5 @@
 package com.rserene.chosen.server.login;
 
-import com.google.common.primitives.Ints;
 import com.rserene.chosen.server.RSLBL;
 import com.rserene.chosen.server.auth.AuthResult;
 import com.rserene.chosen.server.auth.LoginAuthResult;
@@ -14,44 +13,62 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.math.BigInteger;
 import java.net.InetSocketAddress;
-import java.security.PrivateKey;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
-import javax.crypto.SecretKey;
+import net.minecraft.SharedConstants;
 import net.minecraft.network.Connection;
 import net.minecraft.network.HandlerNames;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundChatSessionUpdatePacket;
-import net.minecraft.network.protocol.login.ClientboundHelloPacket;
+import net.minecraft.network.protocol.login.ClientboundApplyOptionsPacket;
+import net.minecraft.network.protocol.login.ClientboundKeyPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
+import net.minecraft.network.protocol.login.ConnectionOptionsPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.network.protocol.login.ServerboundKeyPacket;
+import net.minecraft.network.protocol.login.ServerboundOptionsAppliedPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
-import net.minecraft.util.Crypt;
 import net.minecraft.util.SignatureValidator;
+import net.minecraft.util.crypto.CryptException;
+import net.minecraft.util.crypto.PublicPeerInfo;
+import net.minecraft.util.crypto.SessionKeyExchange;
+import net.minecraft.util.crypto.SessionKeys;
+import net.minecraft.util.crypto.StreamCryptoUtils;
 import org.bukkit.Bukkit;
 
 /**
- * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.2 / Folia）。
+ * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.4 / Folia）。
  *
  * 通过包装 ServerBootstrapAcceptor 的 ChannelInitializer，使每个新连接在
  * initChannel 内（即客户端首个数据包被处理之前）就注入登录拦截器。
- * ServerboundHelloPacket 被消费并替换为携带 shouldAuthenticate=true 的
- * 原生 ClientboundHelloPacket，强制 26.2 客户端携带会话令牌调用 joinServer。
- * ServerboundKeyPacket 被消费后用服务器密钥对解密共享密钥，得到 serverId，
- * 再经 RSLBL 的 AuthHandler（hasJoined）对每个已配置的 Yggdrasil 服务校验。
- * 仅当返回 ALLOW 时，通过反射设置登录监听器的 authenticatedProfile 与
- * state = VERIFYING 恢复 vanilla 登录状态机，由原生 tick() 驱动压缩、
- * 重名检查与 LoginFinished。未认证玩家在登录阶段即被断开，无法进入游戏。
+ *
+ * 26.4 的登录加密已从单一 RSA/AES 共享密钥改为 X25519 + HKDF 的双向会话密钥
+ * 协商（{@link SessionKeyExchange} / {@link SessionKeys}），并新增了
+ * "客户端确认应用连接选项"（{@link ClientboundApplyOptionsPacket} /
+ * {@link ServerboundOptionsAppliedPacket}）阶段。因此本拦截器按原版顺序重放握手：
+ *
+ *  1. ServerboundHelloPacket 被消费，用 {@code MinecraftServer#connectionPeerFactory()}
+ *     生成服务端会话密钥对，回送携带 shouldAuthenticate=true 的
+ *     {@link ClientboundKeyPacket}，强制客户端携带会话令牌调用 joinServer；
+ *  2. ServerboundKeyPacket 被消费后校验 HMAC 完整性签名（防中间人），
+ *     并用双方公钥派生出双向密钥，随后下发 ApplyOptions(FLAG_ENCRYPTION)；
+ *  3. 客户端回 ServerboundOptionsAppliedPacket 时安装双向加密（等价于原版
+ *     applyConnectionOptions），再以 {@code computeKeysAuthenticationDigest()}
+ *     作为 serverId 调用 RSLBL 的 AuthHandler（hasJoined）逐个校验已配置的
+ *     Yggdrasil 服务；
+ *  4. 仅当返回 ALLOW 时，设置登录监听器的 resolvedUserProfile 与
+ *     state = VERIFYING 恢复 vanilla 登录状态机（这两个字段自 26.4 起为 public，
+ *     不再需要反射），由原生 tick() 驱动压缩、重名检查与 LoginFinished。
+ *     未认证玩家在登录阶段即被断开，无法进入游戏。
  *
  * 26.2 起 AsyncPlayerPreLoginEvent 在原版会话校验任务（$1.run）内触发，
  * 而该任务随 key 包被本插件消费而跳过，因此 ALLOW 后需反射调用
@@ -65,17 +82,15 @@ import org.bukkit.Bukkit;
 public final class LoginHandler {
     private static final String HANDLER_NAME = "rslb_login_handler";
     private static final String ACCEPTOR_CLASS = "io.netty.bootstrap.ServerBootstrap$ServerBootstrapAcceptor";
+    /** 原版握手与密钥派生中使用的服务端名称常量（SessionKeyExchange#connectionParams）。 */
+    private static final String SERVER_NAME = "server";
     private static final AtomicInteger AUTH_THREAD_ID = new AtomicInteger();
 
     private final RSLBL plugin;
     private final MinecraftServer server;
     private final Map<Connection, LoginSession> sessions = new ConcurrentHashMap<>();
     private final Set<Object> wrappedAcceptors = ConcurrentHashMap.newKeySet();
-    private final Random random = new Random();
 
-    private Field channelField;
-    private Field authenticatedProfileField;
-    private Field stateField;
     private Method callPlayerPreLoginEventsMethod;
 
     private volatile io.papermc.paper.threadedregions.scheduler.ScheduledTask tickTask;
@@ -84,12 +99,6 @@ public final class LoginHandler {
         this.plugin = plugin;
         this.server = getMinecraftServer();
         try {
-            this.channelField = Connection.class.getDeclaredField("channel");
-            this.channelField.setAccessible(true);
-            this.authenticatedProfileField = ServerLoginPacketListenerImpl.class.getDeclaredField("authenticatedProfile");
-            this.authenticatedProfileField.setAccessible(true);
-            this.stateField = ServerLoginPacketListenerImpl.class.getDeclaredField("state");
-            this.stateField.setAccessible(true);
             this.callPlayerPreLoginEventsMethod =
                 ServerLoginPacketListenerImpl.class.getDeclaredMethod("callPlayerPreLoginEvents", com.mojang.authlib.GameProfile.class);
             this.callPlayerPreLoginEventsMethod.setAccessible(true);
@@ -128,7 +137,7 @@ public final class LoginHandler {
                 if (connection.isMemoryConnection()) {
                     continue;
                 }
-                Channel channel = getChannel(connection);
+                Channel channel = connection.channel;
                 if (channel == null) {
                     continue;
                 }
@@ -231,14 +240,6 @@ public final class LoginHandler {
         }
     }
 
-    private Channel getChannel(Connection connection) {
-        try {
-            return (Channel) this.channelField.get(connection);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private final class Interceptor extends ChannelInboundHandlerAdapter {
         private final Connection connection;
 
@@ -256,6 +257,13 @@ public final class LoginHandler {
                 handleKey(packet);
                 return;
             }
+            if (msg instanceof ServerboundOptionsAppliedPacket packet) {
+                if (handleOptionsApplied()) {
+                    return;
+                }
+                ctx.fireChannelRead(packet);
+                return;
+            }
             if (msg instanceof ServerboundChatSessionUpdatePacket packet) {
                 if (shouldDropChatSession(packet)) {
                     return;
@@ -270,43 +278,92 @@ public final class LoginHandler {
             ctx.fireChannelInactive();
         }
 
+        /**
+         * 消费 LoginStart，改为由服务端主导的会话密钥协商（等价于原版
+         * ServerLoginPacketListenerImpl#handleHello 中 usesAuthentication 分支）。
+         */
         private void handleHello(ServerboundHelloPacket packet) {
             if (sessions.containsKey(this.connection)) {
                 return;
             }
             String username = packet.name();
-            byte[] challenge = Ints.toByteArray(random.nextInt());
-            LoginSession session = new LoginSession(username, getIp(), challenge);
-            sessions.put(this.connection, session);
-            byte[] publicKey = server.getKeyPair().getPublic().getEncoded();
-            this.connection.send(new ClientboundHelloPacket("", publicKey, challenge, true));
-            plugin.logDebug(
-                "Intercepted login start from " + username + " [" + session.getIp() + "], sent encrypted auth request (shouldAuthenticate=true)"
-            );
+            try {
+                int protocolVersion = SharedConstants.getCurrentVersion().protocolVersion();
+                SessionKeyExchange exchange = server.connectionPeerFactory()
+                    .createServerSide(this.connection.channelId(), SERVER_NAME, protocolVersion, true);
+                LoginSession session = new LoginSession(username, getIp(), exchange);
+                sessions.put(this.connection, session);
+                this.connection.send(new ClientboundKeyPacket(
+                    exchange.commonInfo().salt(), SERVER_NAME, exchange.publicKey(), true
+                ));
+                plugin.logDebug(
+                    "Intercepted login start from " + username + " [" + session.getIp() + "], sent key exchange (shouldAuthenticate=true)"
+                );
+            } catch (Exception e) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to start key exchange for " + username, e);
+                kick(username, "认证过程发生错误，请重试");
+            }
         }
 
+        /**
+         * 校验客户端公钥的 HMAC 完整性签名并派生双向会话密钥，
+         * 随后要求客户端确认应用加密选项（26.4 新增的握手阶段）。
+         */
         private void handleKey(ServerboundKeyPacket packet) {
-            LoginSession session = sessions.remove(this.connection);
+            LoginSession session = sessions.get(this.connection);
             if (session == null) {
                 plugin.getLogger().warning("Received key packet without a login session");
                 return;
             }
+            if (session.getKeys() != null) {
+                plugin.getLogger().warning("Received duplicate key packet from " + session.getUsername());
+                return;
+            }
             try {
-                PrivateKey privateKey = server.getKeyPair().getPrivate();
-                if (!packet.isChallengeValid(session.getChallenge(), privateKey)) {
-                    plugin.getLogger().warning("Challenge verification failed for " + session.getUsername());
-                    kick(session, "验证失败，请重新连接");
+                SessionKeyExchange exchange = Objects.requireNonNull(session.getExchange(), "Not in key negotiation");
+                PublicPeerInfo clientInfo = new PublicPeerInfo(packet.clientKey(), session.getUsername());
+                SessionKeys keys = exchange.createSessionKeys(clientInfo);
+                byte[] integrityDigest = keys.computeIntegrityDigest();
+                if (!MessageDigest.isEqual(integrityDigest, packet.signature())) {
+                    plugin.getLogger().warning("Signature mismatch, potential tampering detected: " + session.getUsername());
+                    kick(session.getUsername(), "验证失败，请重新连接");
                     return;
                 }
-                SecretKey secretKey = packet.getSecretKey(privateKey);
-                String serverId = new BigInteger(Crypt.digestData("", server.getKeyPair().getPublic(), secretKey)).toString(16);
-                this.connection.setEncryptionKey(secretKey);
-                plugin.logDebug("Encryption enabled for " + session.getUsername() + ", serverId=" + serverId);
-                authAsync(session, serverId);
+                session.setKeys(keys);
+                session.setIvPair(new StreamCryptoUtils.IVGenerator(integrityDigest).generatePair());
+                this.connection.send(new ClientboundApplyOptionsPacket(ConnectionOptionsPacket.FLAG_ENCRYPTION));
+                plugin.logDebug("Key exchange verified for " + session.getUsername() + ", waiting for options acknowledgement");
             } catch (Exception e) {
-                plugin.getLogger().log(Level.SEVERE,"Failed to process key packet for " + session.getUsername(), e);
-                kick(session, "认证过程发生错误，请重试");
+                plugin.getLogger().log(Level.SEVERE, "Failed to process key packet for " + session.getUsername(), e);
+                kick(session.getUsername(), "认证过程发生错误，请重试");
             }
+        }
+
+        /**
+         * 客户端确认应用加密选项后安装双向密钥（等价于原版 applyConnectionOptions），
+         * 并启动异步 hasJoined 校验。
+         */
+        private boolean handleOptionsApplied() {
+            LoginSession session = sessions.get(this.connection);
+            if (session == null || session.getKeys() == null || session.isEncryptionApplied()) {
+                return false;
+            }
+            session.setEncryptionApplied(true);
+            SessionKeys keys = session.getKeys();
+            StreamCryptoUtils.IVPair ivPair = session.getIvPair();
+            try {
+                this.connection.setEncryptionKey(
+                    keys.inboundStreamKey(SessionKeyExchange.DEFAULT_SERVER_SIDE), ivPair.clientToServer(),
+                    keys.outboundStreamKey(SessionKeyExchange.DEFAULT_SERVER_SIDE), ivPair.serverToClient()
+                );
+                plugin.logDebug("Encryption enabled for " + session.getUsername());
+            } catch (CryptException e) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to enable encryption for " + session.getUsername(), e);
+                kick(session.getUsername(), "认证过程发生错误，请重试");
+                return true;
+            }
+            authAsync(session, keys.computeKeysAuthenticationDigest());
+            return true;
         }
 
         private void authAsync(LoginSession session, String serverId) {
@@ -328,7 +385,7 @@ public final class LoginHandler {
                             mojangProfile = firePlayerPreLoginEvents(loginListener, mojangProfile);
                         } catch (Exception e) {
                             plugin.getLogger().log(Level.SEVERE,"Failed to fire pre-login events for " + session.getUsername(), e);
-                            kick(session, "认证过程发生错误，请重试");
+                            kick(session.getUsername(), "认证过程发生错误，请重试");
                             return;
                         }
                         plugin.logDebug(
@@ -339,11 +396,11 @@ public final class LoginHandler {
                     } else {
                         String reason = authResult.getKickMessage();
                         com.rserene.chosen.server.util.MessageUtil.sendLegacy(Bukkit.getConsoleSender(), reason);
-                        kick(session, reason);
+                        kick(session.getUsername(), reason);
                     }
                 } catch (Exception e) {
                     plugin.getLogger().log(Level.SEVERE,"Auth error for " + session.getUsername(), e);
-                    kick(session, "认证过程发生错误，请重试");
+                    kick(session.getUsername(), "认证过程发生错误，请重试");
                 }
             }, "RSLBL Auth #" + AUTH_THREAD_ID.incrementAndGet()).start();
         }
@@ -355,8 +412,9 @@ public final class LoginHandler {
                 return;
             }
             try {
-                authenticatedProfileField.set(loginListener, profile);
-                stateField.set(loginListener, Enum.valueOf((Class<Enum>) stateField.getType(), "VERIFYING"));
+                // 26.4 起 resolvedUserProfile / state 均为 public 字段，可直接赋值。
+                loginListener.resolvedUserProfile = profile;
+                loginListener.state = ServerLoginPacketListenerImpl.State.VERIFYING;
                 plugin.logDebug(
                     "Login for " + profile.name() + " [" + profile.id() + "] handed to vanilla login state machine"
                 );
@@ -365,15 +423,17 @@ public final class LoginHandler {
             }
         }
 
-        private void kick(LoginSession session, String message) {
+        private void kick(String username, String message) {
             try {
-                net.minecraft.network.chat.Component reason = net.minecraft.network.chat.Component.literal(
+                Component reason = Component.literal(
                     message.replaceAll("&([0-9a-fk-or])", "\u00a7$1")
                 );
                 this.connection.send(new ClientboundLoginDisconnectPacket(reason));
                 this.connection.disconnect(reason);
             } catch (Exception e) {
-                plugin.getLogger().log(Level.SEVERE, "Failed to kick " + session.getUsername(), e);
+                plugin.getLogger().log(Level.SEVERE, "Failed to kick " + username, e);
+            } finally {
+                sessions.remove(this.connection);
             }
         }
 

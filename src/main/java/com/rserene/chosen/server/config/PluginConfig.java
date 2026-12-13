@@ -26,8 +26,8 @@ import com.rserene.chosen.server.config.service.yggdrasil.OfficialYggdrasilServi
 import com.rserene.chosen.server.main.RSLBCore;
 import org.spongepowered.configurate.CommentedConfigurationNode;
 import org.spongepowered.configurate.serialize.SerializationException;
-import org.spongepowered.configurate.yaml.YamlConfigurationLoader;
-import org.spongepowered.configurate.yaml.YamlConfigurationLoader.Builder;
+import org.geysermc.configurate.yaml.YamlConfigurationLoader;
+import org.geysermc.configurate.yaml.YamlConfigurationLoader.Builder;
 
 public class PluginConfig {
    private final File dataFolder;

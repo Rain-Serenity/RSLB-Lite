@@ -13,8 +13,8 @@ import com.rserene.chosen.server.util.Pair;
 import com.rserene.chosen.server.util.ValueUtil;
 import com.rserene.chosen.server.main.RSLBCore;
 import org.spongepowered.configurate.CommentedConfigurationNode;
-import org.spongepowered.configurate.yaml.YamlConfigurationLoader;
-import org.spongepowered.configurate.yaml.YamlConfigurationLoader.Builder;
+import org.geysermc.configurate.yaml.YamlConfigurationLoader;
+import org.geysermc.configurate.yaml.YamlConfigurationLoader.Builder;
 
 public class LanguageHandler implements LanguageAPI {
    private final RSLBCore core;

@@ -13,7 +13,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
- * RSLBL Lite 主插件入口（Paper 26.3 / Folia）。
+ * RSLBL Lite 主插件入口（Paper 26.4 / Folia）。
  *
  * 启动流程：
  *  1. 初始化 RSLBL 核心（RSLBCore）：加载配置、语言文件、认证服务
@@ -122,18 +122,35 @@ public final class RSLBL extends JavaPlugin {
 
     private static boolean isBehindProxy() {
         try {
+            // 现代 Paper（1.19+ / 26.x）已把代理配置迁移到 config/paper-global.yml，
+            // 旧的 paper.yml / spigot.yml 不再生成，因此优先读取新位置。
+            File globalFile = new File("config/paper-global.yml");
+            if (globalFile.exists()) {
+                YamlConfiguration config = YamlConfiguration.loadConfiguration(globalFile);
+                if (config.getBoolean("proxies.velocity.enabled", false)) {
+                    return true;
+                }
+                if (config.getBoolean("proxies.bungee-cord.online-mode", false)) {
+                    return true;
+                }
+            }
+            // 兼容旧版本服务端残留的配置文件。
             File spigotFile = new File("spigot.yml");
             if (spigotFile.exists()) {
                 YamlConfiguration config = YamlConfiguration.loadConfiguration(spigotFile);
-                return config.getBoolean("settings.bungeecord", false);
+                if (config.getBoolean("settings.bungeecord", false)) {
+                    return true;
+                }
             }
             File paperFile = new File("paper.yml");
             if (paperFile.exists()) {
                 YamlConfiguration config = YamlConfiguration.loadConfiguration(paperFile);
-                return config.getBoolean(
+                if (config.getBoolean(
                     "settings.velocity-support.enabled",
                     config.getBoolean("velocity.enabled", false)
-                );
+                )) {
+                    return true;
+                }
             }
         } catch (Exception ignored) {
         }

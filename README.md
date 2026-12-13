@@ -62,7 +62,15 @@ settings:
 ## 环境要求
 
 - Java 25+
-- Paper/Folia 26.3
+- Paper/Folia 26.4（`paperDevBundle("26.4.build.+")`）
+
+> **26.4 兼容说明**：26.4 的原版登录握手改为 X25519 + HKDF 双向会话密钥协商
+> （`SessionKeyExchange` / `SessionKeys`），并新增 `ApplyOptions` 确认阶段；
+> 本插件已按新协议重放握手（拦截 LoginStart → 下发 `ClientboundKeyPacket`
+> → 校验完整性签名 → 下发 `ApplyOptions(FLAG_ENCRYPTION)` → 客户端回
+> `OptionsApplied` 后安装双向加密 → hasJoined 校验 → 交还原版状态机）。
+> 由于 configurate 在 26.4 中由 GeyserMC 分支提供，`configurate-yaml`
+> 的包名变为 `org.geysermc.configurate.yaml`（已在打包时重定位）。
 
 ## 许可
 本项目为原创项目，采用 GPL-3.0 开源协议。  
