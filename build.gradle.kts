@@ -11,7 +11,7 @@ repositories {
 }
 
 dependencies {
-    paperweight.paperDevBundle("26.4.1.build.+")
+    paperweight.paperDevBundle("26.4.build.+")
 
     compileOnly("org.jetbrains:annotations:26.1.0")
     compileOnly("org.projectlombok:lombok:1.18.48")
@@ -69,7 +69,7 @@ tasks {
     }
 
     runServer {
-        minecraftVersion("26.4.1")
+        minecraftVersion("26.4")
         jvmArgs("-Xms2G", "-Xmx2G")
     }
 

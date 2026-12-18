@@ -11,7 +11,6 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
-import io.papermc.paper.network.ChannelAttributes;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
@@ -47,7 +46,7 @@ import net.minecraft.util.crypto.StreamCryptoUtils;
 import org.bukkit.Bukkit;
 
 /**
- * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.4.1 / Folia）。
+ * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.4 / Folia）。
  *
  * 通过包装 ServerBootstrapAcceptor 的 ChannelInitializer，使每个新连接在
  * initChannel 内（即客户端首个数据包被处理之前）就注入登录拦截器。
@@ -289,7 +288,7 @@ public final class LoginHandler {
             }
             String username = packet.name();
             try {
-                int protocolVersion = resolveKeyExchangeProtocolVersion();
+                int protocolVersion = SharedConstants.getCurrentVersion().protocolVersion();
                 SessionKeyExchange exchange = server.connectionPeerFactory()
                     .createServerSide(this.connection.channelId(), SERVER_NAME, protocolVersion, true);
                 LoginSession session = new LoginSession(username, getIp(), exchange);
@@ -442,21 +441,6 @@ public final class LoginHandler {
             ServerLoginPacketListenerImpl loginListener, com.mojang.authlib.GameProfile profile
         ) throws Exception {
             return (com.mojang.authlib.GameProfile) LoginHandler.this.callPlayerPreLoginEventsMethod.invoke(loginListener, profile);
-        }
-
-        /**
-         * 解析参与会话密钥派生（HKDF 的 {@code protocol=} 参数）的协议版本。
-         *
-         * 26.4.1 起原版改为优先读取 {@link ChannelAttributes#KEY_EXCHANGE_PROTOCOL_VERSION}：
-         * 客户端会用"自己的协议版本"签名密钥交换，当握手包里的协议版本被代理/协议转换插件
-         * （如 ViaVersion + ViaBackwards 为低版本客户端改写握手）改动时，服务端必须使用
-         * 同一版本号，否则签名/密钥派生不一致会导致登录失败。未设置时回退到服务端自身版本。
-         */
-        private int resolveKeyExchangeProtocolVersion() {
-            Integer override = this.connection.channel != null
-                ? this.connection.channel.attr(ChannelAttributes.KEY_EXCHANGE_PROTOCOL_VERSION).get()
-                : null;
-            return override != null ? override : SharedConstants.getCurrentVersion().protocolVersion();
         }
 
         private String getIp() {
