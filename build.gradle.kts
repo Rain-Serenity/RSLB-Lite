@@ -75,6 +75,8 @@ tasks {
 
     processResources {
         val props = mapOf("version" to version)
+        // 声明为任务输入，保证修改 version 后 processResources 不会因缓存/增量判断而跳过
+        inputs.properties(props)
         filesMatching("plugin.yml") {
             expand(props)
         }

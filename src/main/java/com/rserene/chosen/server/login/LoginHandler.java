@@ -91,7 +91,6 @@ public final class LoginHandler {
     private final MinecraftServer server;
     private final Map<Connection, LoginSession> sessions = new ConcurrentHashMap<>();
     private final Set<Object> wrappedAcceptors = ConcurrentHashMap.newKeySet();
-    private final ViaCompat viaCompat;
 
     private Method callPlayerPreLoginEventsMethod;
 
@@ -100,7 +99,6 @@ public final class LoginHandler {
     public LoginHandler(RSLBL plugin) {
         this.plugin = plugin;
         this.server = getMinecraftServer();
-        this.viaCompat = new ViaCompat(plugin.getLogger());
         try {
             this.callPlayerPreLoginEventsMethod =
                 ServerLoginPacketListenerImpl.class.getDeclaredMethod("callPlayerPreLoginEvents", com.mojang.authlib.GameProfile.class);
@@ -370,16 +368,9 @@ public final class LoginHandler {
         }
 
         private void authAsync(LoginSession session, String serverId) {
-            // 低版本客户端经 ViaBackwards 接入时，会话服务器记录的是旧版 SHA-1 serverHash，
-            // 需要向 Via 查询 26.4 digest 对应的旧 hash 再发起 hasJoined。
-            final String effectiveServerId = LoginHandler.this.viaCompat.resolveServerId(serverId);
-            if (!effectiveServerId.equals(serverId)) {
-                plugin.logDebug("ViaBackwards client detected for " + session.getUsername()
-                    + ", using legacy session hash for hasJoined");
-            }
             new Thread(() -> {
                 try {
-                    LoginAuthResult authResult = (LoginAuthResult) plugin.getCoreAPI().getAuthHandler().auth(session.getUsername(), effectiveServerId, session.getIp());
+                    LoginAuthResult authResult = (LoginAuthResult) plugin.getCoreAPI().getAuthHandler().auth(session.getUsername(), serverId, session.getIp());
                     if (authResult.getResult() == AuthResult.Result.ALLOW) {
                         com.rserene.chosen.server.profile.GameProfile profile = authResult.getResponse();
                         com.mojang.authlib.GameProfile mojangProfile = toMojangProfile(profile);
