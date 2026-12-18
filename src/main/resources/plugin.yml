@@ -3,7 +3,8 @@ version: '${version}'
 main: com.rserene.chosen.server.RSLBL
 author: Chosen_1st
 website: www.RSerene.com
-api-version: '26.4'
+api-version: '26.4.1'
+softdepend: [ViaVersion]
 folia-supported: true
 commands:
   rslb:

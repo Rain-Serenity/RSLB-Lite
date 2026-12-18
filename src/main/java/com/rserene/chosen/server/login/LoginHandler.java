@@ -11,6 +11,7 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
+import io.papermc.paper.network.ChannelAttributes;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
@@ -46,7 +47,7 @@ import net.minecraft.util.crypto.StreamCryptoUtils;
 import org.bukkit.Bukkit;
 
 /**
- * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.4 / Folia）。
+ * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.4.1 / Folia）。
  *
  * 通过包装 ServerBootstrapAcceptor 的 ChannelInitializer，使每个新连接在
  * initChannel 内（即客户端首个数据包被处理之前）就注入登录拦截器。
@@ -90,6 +91,7 @@ public final class LoginHandler {
     private final MinecraftServer server;
     private final Map<Connection, LoginSession> sessions = new ConcurrentHashMap<>();
     private final Set<Object> wrappedAcceptors = ConcurrentHashMap.newKeySet();
+    private final ViaCompat viaCompat;
 
     private Method callPlayerPreLoginEventsMethod;
 
@@ -98,6 +100,7 @@ public final class LoginHandler {
     public LoginHandler(RSLBL plugin) {
         this.plugin = plugin;
         this.server = getMinecraftServer();
+        this.viaCompat = new ViaCompat(plugin.getLogger());
         try {
             this.callPlayerPreLoginEventsMethod =
                 ServerLoginPacketListenerImpl.class.getDeclaredMethod("callPlayerPreLoginEvents", com.mojang.authlib.GameProfile.class);
@@ -288,7 +291,7 @@ public final class LoginHandler {
             }
             String username = packet.name();
             try {
-                int protocolVersion = SharedConstants.getCurrentVersion().protocolVersion();
+                int protocolVersion = resolveKeyExchangeProtocolVersion();
                 SessionKeyExchange exchange = server.connectionPeerFactory()
                     .createServerSide(this.connection.channelId(), SERVER_NAME, protocolVersion, true);
                 LoginSession session = new LoginSession(username, getIp(), exchange);
@@ -367,9 +370,16 @@ public final class LoginHandler {
         }
 
         private void authAsync(LoginSession session, String serverId) {
+            // 低版本客户端经 ViaBackwards 接入时，会话服务器记录的是旧版 SHA-1 serverHash，
+            // 需要向 Via 查询 26.4 digest 对应的旧 hash 再发起 hasJoined。
+            final String effectiveServerId = LoginHandler.this.viaCompat.resolveServerId(serverId);
+            if (!effectiveServerId.equals(serverId)) {
+                plugin.logDebug("ViaBackwards client detected for " + session.getUsername()
+                    + ", using legacy session hash for hasJoined");
+            }
             new Thread(() -> {
                 try {
-                    LoginAuthResult authResult = (LoginAuthResult) plugin.getCoreAPI().getAuthHandler().auth(session.getUsername(), serverId, session.getIp());
+                    LoginAuthResult authResult = (LoginAuthResult) plugin.getCoreAPI().getAuthHandler().auth(session.getUsername(), effectiveServerId, session.getIp());
                     if (authResult.getResult() == AuthResult.Result.ALLOW) {
                         com.rserene.chosen.server.profile.GameProfile profile = authResult.getResponse();
                         com.mojang.authlib.GameProfile mojangProfile = toMojangProfile(profile);
@@ -441,6 +451,21 @@ public final class LoginHandler {
             ServerLoginPacketListenerImpl loginListener, com.mojang.authlib.GameProfile profile
         ) throws Exception {
             return (com.mojang.authlib.GameProfile) LoginHandler.this.callPlayerPreLoginEventsMethod.invoke(loginListener, profile);
+        }
+
+        /**
+         * 解析参与会话密钥派生（HKDF 的 {@code protocol=} 参数）的协议版本。
+         *
+         * 26.4.1 起原版改为优先读取 {@link ChannelAttributes#KEY_EXCHANGE_PROTOCOL_VERSION}：
+         * 客户端会用"自己的协议版本"签名密钥交换，当握手包里的协议版本被代理/协议转换插件
+         * （如 ViaVersion + ViaBackwards 为低版本客户端改写握手）改动时，服务端必须使用
+         * 同一版本号，否则签名/密钥派生不一致会导致登录失败。未设置时回退到服务端自身版本。
+         */
+        private int resolveKeyExchangeProtocolVersion() {
+            Integer override = this.connection.channel != null
+                ? this.connection.channel.attr(ChannelAttributes.KEY_EXCHANGE_PROTOCOL_VERSION).get()
+                : null;
+            return override != null ? override : SharedConstants.getCurrentVersion().protocolVersion();
         }
 
         private String getIp() {

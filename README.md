@@ -62,7 +62,7 @@ settings:
 ## 环境要求
 
 - Java 25+
-- Paper/Folia 26.4（`paperDevBundle("26.4.build.+")`）
+- Paper/Folia 26.4.1（`paperDevBundle("26.4.1.build.+")`）
 
 > **26.4 兼容说明**：26.4 的原版登录握手改为 X25519 + HKDF 双向会话密钥协商
 > （`SessionKeyExchange` / `SessionKeys`），并新增 `ApplyOptions` 确认阶段；
@@ -71,6 +71,14 @@ settings:
 > `OptionsApplied` 后安装双向加密 → hasJoined 校验 → 交还原版状态机）。
 > 由于 configurate 在 26.4 中由 GeyserMC 分支提供，`configurate-yaml`
 > 的包名变为 `org.geysermc.configurate.yaml`（已在打包时重定位）。
+>
+> **26.4.1**：原版新增 `ChannelAttributes.KEY_EXCHANGE_PROTOCOL_VERSION` 通道属性，
+> 允许代理/协议转换插件覆盖参与密钥派生的协议版本，插件已同步读取该属性。
+>
+> **ViaVersion / ViaBackwards**：26.4.1 服务端 + ViaBackwards 5.13.2 时，低版本客户端
+> 也能完成登录握手与认证。ViaBackwards 会用旧的 RSA 握手对接低版本客户端，低版本客户端
+> 提交给会话服务器的是旧版 SHA-1 serverHash；插件会自动向 Via 查询该重定向并在自己的
+> hasJoined 请求中使用旧 hash（未安装 Via 时无影响）。
 
 ## 许可
 本项目为原创项目，采用 GPL-3.0 开源协议。  
